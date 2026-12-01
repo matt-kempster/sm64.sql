@@ -79,7 +79,7 @@ Pages on every push to `master`. See [`web/README.md`](web/README.md).
 | `behavior` | `include/behavior_data.h` + `data/behavior_data.c` | `behavior_name`, `obj_list` |
 | `behavior_command` | `data/behavior_data.c` | `behavior_name`, `seq`, `command`, `args`, `args_json` |
 | `behavior_jump` | `data/behavior_data.c` | `behavior_name`, `seq`, `kind` (`goto`/`call`), `target_behavior`, `target_seq` |
-| `behavior_call` | `src/game/behaviors/*.inc.c` | `behavior_name`, `function`, `seq`, `call`, `args`, `args_json`, `file`, `line` |
+| `behavior_call` | `src/game/behaviors/*.inc.c` | `behavior_name`, `function`, `seq`, `call`, `args`, `args_json`, `file`, `line`, `gated_by` |
 | `behavior_data_spawn` | `src/game/behaviors/*.inc.c` | `behavior_name`, `spawned_behavior`, `spawned_model`, `source`, `function`, `file`, `line` |
 | `mario_action` | `include/sm64.h` + `src/game/mario*.c` | `action_name`, `id` (hex), `group_name`, `flags_json`, `handler`, `file`, `line` |
 | `mario_action_call` | `src/game/mario*.c` | `action_name`, `function`, `seq`, `call`, `target`, `condition`, `args`, `args_json`, `file`, `line` |
@@ -168,6 +168,14 @@ from the same row). The **`behavior_all_spawns`** view then unions all three
 sources — `behavior_spawn` (bytecode), `behavior_calls_spawn` (literal C), and
 `behavior_data_spawn` (data-table) — tagged by `origin`, for the complete spawn
 graph.
+
+Behaviors that share a C file are told apart by their variant byte
+(`oBhvParams2ndByte`). When a behavior's own script or init fixes that byte, a
+branch testing it for another value is refuted: the small bully shares
+`bhv_bully_loop` with the big one but never spawns its star. A refuted call keeps
+a `gated_by`, is not followed, drops out of the relation views, and stays visible
+in `behavior_call_refuted`. A byte that comes from placement (a small Whomp's, a
+Mr. I's) is not fixed, so those behaviors keep every branch.
 
 Completeness is auditable rather than assumed: nothing is filtered at parse time,
 so `behavior_call_unclassified` lists every captured call a relation view does

@@ -502,6 +502,37 @@ def test_behavior_call_relations_over_real_data(conn):
     assert n("behavior_calls_morph") >= 5
 
 
+def test_behavior_variants_over_real_data(conn):
+    """Bullies, Big Boos and Whomps share C; each keeps only its own branches."""
+    cur = conn.cursor()
+
+    def spawns(behavior):
+        return {
+            row[0]
+            for row in cur.execute(
+                "SELECT spawned_behavior FROM behavior_all_spawns "
+                "WHERE behavior_name = ?",
+                (behavior,),
+            ).fetchall()
+        }
+
+    for small in ("bhvSmallBully", "bhvSmallChillBully"):
+        assert "bhvStarSpawnCoordinates" not in spawns(small)
+        assert "bhvMovingYellowCoin" in spawns(small)
+    for big in ("bhvBigBully", "bhvBigChillBully"):
+        assert "bhvStarSpawnCoordinates" in spawns(big)
+        assert "bhvMovingYellowCoin" not in spawns(big)
+    # The staircase appears after the ghost hunt only; all three Boos give a star.
+    assert "bhvBooStaircase" in spawns("bhvGhostHuntBigBoo")
+    assert "bhvBooStaircase" not in spawns("bhvBalconyBigBoo")
+    assert "bhvStarSpawnCoordinates" in spawns("bhvBalconyBigBoo")
+    refuted = cur.execute(
+        "SELECT COUNT(*) FROM behavior_call_refuted WHERE behavior_name = ?",
+        ("bhvSmallBully",),
+    ).fetchone()[0]
+    assert refuted > 0
+
+
 def test_behavior_call_classification_is_complete(conn):
     # Completeness guard: a call family that any relation view claims to classify
     # must NOT also appear in the unclassified residue -- the views and the

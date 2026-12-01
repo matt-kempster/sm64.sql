@@ -17,7 +17,7 @@ ships to the web client. It is pinned to 0.21.x in pyproject (its
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, FrozenSet, List, Optional, Set
+from typing import Callable, Dict, FrozenSet, List, Optional, Set
 
 import tree_sitter_c
 from tree_sitter import Language, Parser
@@ -42,6 +42,7 @@ class Call:
     args: List[str]
     line: int
     condition: Optional[str] = None  # nearest enclosing if-guard (None if none)
+    guards: List[str] = field(default_factory=list)  # every one, innermost first
 
 
 @dataclass
@@ -125,23 +126,23 @@ def function_params(node) -> List[Optional[str]]:
     return params
 
 
-def _guard_condition(call_node) -> Optional[str]:
-    """The condition under which ``call_node`` runs: the nearest enclosing ``if``.
+def _guard_conditions(call_node) -> List[str]:
+    """The conditions under which ``call_node`` runs: every enclosing ``if``,
+    innermost first.
 
-    Walks up to the innermost ``if_statement`` the call sits inside (stopping at
-    the function boundary). A call in the ``else`` branch is negated. The outer
-    parentheses are stripped and whitespace collapsed, so the result reads as a
-    label -- e.g. ``m->input & INPUT_B_PRESSED`` or ``!(m->vel[1] > 0.0f)``. A
-    call guarded by nothing (or by a switch / early-return idiom) returns None.
+    Walks up to the function boundary. A call in an ``else`` branch is negated.
+    The outer parentheses are stripped and whitespace collapsed, so each reads as
+    a label -- e.g. ``m->input & INPUT_B_PRESSED`` or ``!(m->vel[1] > 0.0f)``. A
+    call guarded by nothing (or by a switch / early-return idiom) has none.
     """
+    guards: List[str] = []
     child = call_node
     node = call_node.parent
-    while node is not None:
-        if node.type == "function_definition":
-            return None
+    while node is not None and node.type != "function_definition":
         if node.type == "if_statement":
             cond = node.child_by_field_name("condition")
-            if cond is not None:
+            # A call inside the condition itself is not guarded by it.
+            if cond is not None and child != cond:
                 text = " ".join(cond.text.decode().split())
                 if text.startswith("(") and text.endswith(")"):
                     text = text[1:-1].strip()
@@ -149,10 +150,10 @@ def _guard_condition(call_node) -> Optional[str]:
                 # `else` body, the call runs under the negated condition.
                 alt = node.child_by_field_name("alternative")
                 in_else = alt is not None and child == alt
-                return f"!({text})" if in_else else text
+                guards.append(f"!({text})" if in_else else text)
         child = node
         node = node.parent
-    return None
+    return guards
 
 
 def collect_calls(body) -> List[Call]:
@@ -171,12 +172,14 @@ def collect_calls(body) -> List[Call]:
                     for child in arg_list.named_children
                     if child.type != "comment"
                 ]
+                guards = _guard_conditions(node)
                 calls.append(
                     Call(
                         fn.text.decode(),
                         args,
                         node.start_point[0] + 1,
-                        _guard_condition(node),
+                        guards[0] if guards else None,
+                        guards,
                     )
                 )
         for child in node.children:
@@ -254,6 +257,7 @@ def reachable(
     recursion_set: Set[str],
     action_tables: Optional[Dict[str, List[str]]] = None,
     dispatchers: FrozenSet[str] = frozenset(),
+    follow: Optional[Callable[[Call], bool]] = None,
 ) -> Set[str]:
     """Functions reachable from ``root`` through a chosen ``recursion_set``.
 
@@ -264,7 +268,8 @@ def reachable(
     its first argument names in ``action_tables`` -- the only way functions
     invoked through a function-pointer table are reached. ``root`` itself is
     always included, even when it lives outside the recursion set (an external
-    entry point).
+    entry point). ``follow`` can veto a call site, e.g. one whose guard is known
+    to be false.
     """
     action_tables = action_tables or {}
     seen = {root}
@@ -280,6 +285,8 @@ def reachable(
         if fn is None:
             continue
         for call in fn.calls:
+            if follow is not None and not follow(call):
+                continue
             enqueue(call.callee)
             if call.callee in dispatchers and call.args:
                 for action_fn in action_tables.get(call.args[0], ()):

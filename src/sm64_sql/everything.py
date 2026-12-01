@@ -1,3 +1,4 @@
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -6,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple, Type
 from sm64_sql.area import SM64Area, parse_areas
 from sm64_sql.behavior import SM64Behavior, parse_behaviors
 from sm64_sql.behavior_call import (
+    VARIANT_FIELD,
     SM64BehaviorCall,
     SM64BehaviorDataSpawn,
     parse_behavior_calls,
@@ -399,7 +401,7 @@ ENTITY_VIEWS: List[Tuple[str, str]] = [
                (SELECT value FROM json_each(args_json)
                 WHERE value GLOB 'MODEL_*' LIMIT 1) AS spawned_model
         FROM behavior_call
-        WHERE call IN ('spawn_object', 'spawn_object_relative',
+        WHERE gated_by IS NULL AND call IN ('spawn_object', 'spawn_object_relative',
                        'spawn_object_relative_with_scale',
                        'spawn_object_abs_with_rot', 'spawn_object_at_origin',
                        'spawn_object_rel_with_rot', 'spawn_object_with_scale',
@@ -416,7 +418,7 @@ ENTITY_VIEWS: List[Tuple[str, str]] = [
                (SELECT value FROM json_each(args_json)
                 WHERE value GLOB 'SOUND_*' LIMIT 1) AS sound
         FROM behavior_call
-        WHERE call IN ('cur_obj_play_sound_1', 'cur_obj_play_sound_2',
+        WHERE gated_by IS NULL AND call IN ('cur_obj_play_sound_1', 'cur_obj_play_sound_2',
                        'cur_obj_play_sound_at_anim_range', 'play_sound',
                        'create_sound_spawner')
           AND EXISTS (SELECT 1 FROM json_each(args_json)
@@ -431,7 +433,7 @@ ENTITY_VIEWS: List[Tuple[str, str]] = [
                (SELECT value FROM json_each(args_json)
                 WHERE value GLOB 'MODEL_*' LIMIT 1) AS model
         FROM behavior_call
-        WHERE call = 'cur_obj_set_model'
+        WHERE gated_by IS NULL AND call = 'cur_obj_set_model'
           AND EXISTS (SELECT 1 FROM json_each(args_json)
                       WHERE value GLOB 'MODEL_*')
         """,
@@ -444,7 +446,7 @@ ENTITY_VIEWS: List[Tuple[str, str]] = [
                (SELECT value FROM json_each(args_json)
                 WHERE value GLOB 'DIALOG_[0-9]*' LIMIT 1) AS dialog
         FROM behavior_call
-        WHERE call IN ('cur_obj_update_dialog',
+        WHERE gated_by IS NULL AND call IN ('cur_obj_update_dialog',
                        'cur_obj_update_dialog_with_cutscene',
                        'cutscene_object_with_dialog',
                        'create_dialog_box_with_response')
@@ -460,7 +462,7 @@ ENTITY_VIEWS: List[Tuple[str, str]] = [
                (SELECT value FROM json_each(args_json)
                 WHERE value GLOB 'bhv[A-Z0-9]*' LIMIT 1) AS becomes_behavior
         FROM behavior_call
-        WHERE call IN ('cur_obj_set_behavior', 'obj_set_behavior')
+        WHERE gated_by IS NULL AND call IN ('cur_obj_set_behavior', 'obj_set_behavior')
           AND EXISTS (SELECT 1 FROM json_each(args_json)
                       WHERE value GLOB 'bhv[A-Z0-9]*')
         """,
@@ -473,11 +475,25 @@ ENTITY_VIEWS: List[Tuple[str, str]] = [
                (SELECT value FROM json_each(args_json)
                 WHERE value GLOB 'bhv[A-Z0-9]*' LIMIT 1) AS target_behavior
         FROM behavior_call
-        WHERE call IN ('cur_obj_nearest_object_with_behavior',
+        WHERE gated_by IS NULL AND call IN ('cur_obj_nearest_object_with_behavior',
                        'obj_nearest_object_with_behavior',
                        'cur_obj_has_behavior', 'obj_has_behavior')
           AND EXISTS (SELECT 1 FROM json_each(args_json)
                       WHERE value GLOB 'bhv[A-Z0-9]*')
+        """,
+    ),
+    # Refutation audit: calls in shared C that this behavior can never make, because
+    # an enclosing guard tests the variant byte (oBhvParams2ndByte) for a value its
+    # own script or init rules out -- the small bully's star. Excluded from the
+    # relation views above; kept here with the guard, visible.
+    (
+        "behavior_call_refuted",
+        """
+        CREATE VIEW behavior_call_refuted AS
+        SELECT behavior_name, function, call, args, gated_by, file, line
+        FROM behavior_call
+        WHERE gated_by IS NOT NULL
+        ORDER BY behavior_name, file, line
         """,
     ),
     # Completeness audit: every captured call site that NO relation view above
@@ -814,6 +830,11 @@ def parse_repo(repo: Path) -> SM64Everything:
         repo / "include" / "behavior_data.h",
         behavior_data_c,
     )
+    # Named integer constants used by behavior params (WARP_NODE_*, STAR_INDEX_*).
+    sm64_constants = parse_constants(
+        repo / "include" / "object_constants.h",
+        repo / "src" / "game" / "level_update.h",
+    )
     # The ordered command stream of every behavior script (the backbone the
     # behavior_spawn / behavior_native / behavior_resource views read from).
     sm64_behavior_commands = (
@@ -837,7 +858,23 @@ def parse_repo(repo: Path) -> SM64Everything:
                 owners = root_to_behaviors.setdefault(command.args, [])
                 if behavior_name not in owners:
                     owners.append(behavior_name)
-    parsed_behavior_code = parse_behavior_calls(repo, root_to_behaviors)
+    # The variant byte each script gives itself (SET_INT(oBhvParams2ndByte, X)),
+    # which tells apart behaviors that share their C.
+    script_variants = {
+        behavior_name: [
+            args[1] if command.command == "SET_INT" else ""  # "": not a constant
+            for command in run
+            for args in [json.loads(command.args_json)]
+            if len(args) > 1 and args[0] == VARIANT_FIELD
+        ]
+        for behavior_name, run in behavior_runs.items()
+    }
+    parsed_behavior_code = parse_behavior_calls(
+        repo,
+        root_to_behaviors,
+        script_variants,
+        {constant.name: constant.value for constant in sm64_constants},
+    )
     sm64_behavior_calls = parsed_behavior_code.calls
     sm64_behavior_data_spawns = parsed_behavior_code.data_spawns
     # Mario's action state machine: the ACT_* nodes and the transitions mined
@@ -867,11 +904,6 @@ def parse_repo(repo: Path) -> SM64Everything:
         sm64_course_names, sm64_stars = parse_course_text(courses_text_file)
     else:
         sm64_course_names, sm64_stars = [], []
-    # Named integer constants used by behavior params (WARP_NODE_*, STAR_INDEX_*).
-    sm64_constants = parse_constants(
-        repo / "include" / "object_constants.h",
-        repo / "src" / "game" / "level_update.h",
-    )
     return SM64Everything(
         sm64_objects=sm64_objects,
         sm64_macro_objects=sm64_macro_objects,

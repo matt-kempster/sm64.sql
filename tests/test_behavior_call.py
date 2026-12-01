@@ -203,3 +203,59 @@ def test_unparsed_root_is_skipped(tmp_path: Path):
     roots = {"bhv_thing_loop": ["bhvThing"], "func": ["bhvBogus"]}
     rows = parse_behavior_calls(tmp_path, roots).calls
     assert {r.behavior_name for r in rows} == {"bhvThing"}
+
+
+def test_variant_byte_refutes_the_siblings_branch(tmp_path: Path):
+    # The bullies share a loop; only the big one's death spawns the star.
+    _behaviors_dir(tmp_path).joinpath("bully.inc.c").write_text(
+        "void bhv_small_init(void) { o->oBhvParams2ndByte = BP_SMALL; }\n"
+        "void bhv_big_init(void) { o->oBhvParams2ndByte = BP_BIG; }\n"
+        "void bhv_maybe_init(void) {\n"
+        "    if (o->oTimer == 0) { o->oBhvParams2ndByte = BP_SMALL; }\n"
+        "}\n"
+        "void spawn_star(void) { spawn_object(o, MODEL_STAR, bhvStar); }\n"
+        "void bhv_loop(void) {\n"
+        "    if (o->oBhvParams2ndByte == BP_SMALL) {\n"
+        "        if (o->oTimer == 1) { spawn_object(o, MODEL_COIN, bhvCoin); }\n"
+        "    } else {\n"
+        "        spawn_star();\n"
+        "    }\n"
+        "    if (o->oTimer == 2 || o->oBhvParams2ndByte == BP_BIG) {\n"
+        "        spawn_object(o, MODEL_SMOKE, bhvSmoke);\n"
+        "    }\n"
+        "}\n"
+    )
+    roots = {
+        "bhv_small_init": ["bhvSmall"],
+        "bhv_big_init": ["bhvBig"],
+        "bhv_maybe_init": ["bhvMaybe"],
+        "bhv_loop": ["bhvSmall", "bhvBig", "bhvMaybe", "bhvPlaced", "bhvScripted"],
+    }
+    rows = parse_behavior_calls(
+        tmp_path,
+        roots,
+        {"bhvScripted": ["BP_BIG"]},
+        {"BP_SMALL": 0, "BP_BIG": 1},
+    ).calls
+
+    def spawns(behavior):
+        return {
+            r.args.split(", ")[-1]
+            for r in rows
+            if r.behavior_name == behavior
+            and r.call == "spawn_object"
+            and r.gated_by is None
+        }
+
+    # A guard with || is never trusted, so everyone keeps the smoke.
+    assert spawns("bhvSmall") == {"bhvCoin", "bhvSmoke"}
+    assert spawns("bhvBig") == {"bhvStar", "bhvSmoke"}
+    assert spawns("bhvScripted") == {"bhvStar", "bhvSmoke"}
+    # Unknown (set by placement) or only sometimes set: keep both branches.
+    assert spawns("bhvMaybe") == {"bhvCoin", "bhvStar", "bhvSmoke"}
+    assert spawns("bhvPlaced") == {"bhvCoin", "bhvStar", "bhvSmoke"}
+    # The refuted call stays, with the guard that rules it out.
+    refuted = [r for r in rows if r.behavior_name == "bhvSmall" and r.gated_by]
+    assert [(r.call, r.gated_by) for r in refuted] == [
+        ("spawn_star", "!(o->oBhvParams2ndByte == BP_SMALL)")
+    ]

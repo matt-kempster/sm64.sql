@@ -21,6 +21,10 @@ attributed to the behavior(s) that reach it:
 - Every function reached from a root is attributed to that root's behavior(s);
   a helper reached from two behaviors is attributed to both.
 
+Behaviors that share a C file are told apart: a branch on the variant byte
+(``oBhvParams2ndByte``) that a behavior's own script or init fixes to another
+value is refuted for it -- its calls keep a ``gated_by`` and are not followed.
+
 The result is one ``SM64BehaviorCall`` row per (behavior, call site). The
 high-value relations (spawns / sounds / dialog / model / morph / seek) are
 derived from this backbone as SQL views (``behavior_calls_*`` in
@@ -34,13 +38,16 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional, Set
 
 from sm64_sql.c_parse import (
+    Call,
     Func,
     find_descendant,
+    function_name,
     functions_from_tree,
     get_parser,
+    iter_nodes,
     parse_c_functions,
     reachable,
 )
@@ -92,6 +99,7 @@ class SM64BehaviorCall:
     args_json: str  # JSON array of the top-level arguments ("[]" for none)
     file: str  # repo-relative path of the definition (clickable provenance)
     line: int  # 1-based line of the call site
+    gated_by: Optional[str] = None  # a guard this behavior never satisfies -> refuted
 
 
 @dataclass
@@ -107,6 +115,88 @@ class SM64BehaviorDataSpawn:
     function: str  # the C function the spawn sits in
     file: str
     line: int
+
+
+# Sibling behaviors often share one C file and tell themselves apart by this byte:
+# the small and the big bully both run bhv_bully_loop, and only the big one's
+# death spawns a star. A behavior whose own script or init fixes the byte can
+# never run the branches for the other value.
+VARIANT_FIELD = "oBhvParams2ndByte"
+_VARIANT_TEST = re.compile(rf"o->{VARIANT_FIELD}\s*(==|!=)\s*(\w+)")
+_VARIANT_CLAUSE = re.compile(r"!\((?P<neg>[^()&|]*)\)|\(?(?P<pos>[^()&|]*)\)?")
+
+
+@dataclass
+class VariantAssignment:
+    """``o->oBhvParams2ndByte = value`` in a C function."""
+
+    value: str
+    unconditional: bool  # a direct statement of the function body
+
+
+def _variant_assignments(tree) -> Dict[str, List[VariantAssignment]]:
+    """Every assignment to the variant byte of ``o``, by function."""
+    found: Dict[str, List[VariantAssignment]] = {}
+    for fn_node in iter_nodes(tree.root_node, "function_definition"):
+        name = function_name(fn_node)
+        body = fn_node.child_by_field_name("body")
+        if name is None or body is None:
+            continue
+        for node in iter_nodes(body, "assignment_expression"):
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if left is None or right is None:
+                continue
+            if left.text.decode().replace(" ", "") != f"o->{VARIANT_FIELD}":
+                continue
+            operator = node.child_by_field_name("operator")
+            plain = operator is None or operator.text == b"="
+            found.setdefault(name, []).append(
+                VariantAssignment(
+                    right.text.decode() if plain else "",
+                    node.parent is not None and node.parent.parent == body,
+                )
+            )
+    return found
+
+
+def _int_value(text: str, constants: Dict[str, int]) -> Optional[int]:
+    try:
+        return int(text, 0)
+    except ValueError:
+        return constants.get(text)
+
+
+def _refuting_guard(
+    call: Call, variant: Optional[int], constants: Dict[str, int]
+) -> Optional[str]:
+    """The enclosing guard that is always false when the byte is ``variant``.
+
+    Only a comparison that must hold for the call to run counts: a whole guard,
+    or a conjunct of one. A guard with ``||`` refutes nothing.
+    """
+    if variant is None:
+        return None
+    for guard in call.guards:
+        if "||" in guard:
+            continue
+        # A negated conjunction is not a conjunction of negations.
+        clauses = [guard] if guard.startswith("!(") else guard.split("&&")
+        for clause in clauses:
+            match = _VARIANT_CLAUSE.fullmatch(clause.strip())
+            if match is None:
+                continue
+            negated = match.group("neg") is not None
+            test = _VARIANT_TEST.fullmatch(
+                (match.group("neg") if negated else match.group("pos")).strip()
+            )
+            value = _int_value(test.group(2), constants) if test else None
+            if test is None or value is None:
+                continue
+            holds = (variant == value) == (test.group(1) == "==")
+            if holds == negated:
+                return guard
+    return None
 
 
 @dataclass
@@ -248,6 +338,7 @@ def _resolve_data_spawns(
     funcs: Dict[str, Func],
     func_behaviors: Dict[str, Set[str]],
     behavior_tables: Dict[str, List["tuple"]],
+    gate: Callable[[str, Call], Optional[str]],
 ) -> List[SM64BehaviorDataSpawn]:
     """Resolve spawns whose behavior argument is a runtime value.
 
@@ -263,7 +354,7 @@ def _resolve_data_spawns(
     callers: Dict[str, List["tuple"]] = {}
     for fn in funcs.values():
         for call in fn.calls:
-            callers.setdefault(call.callee, []).append((fn.name, call.args))
+            callers.setdefault(call.callee, []).append((fn.name, call))
 
     rows: List[SM64BehaviorDataSpawn] = []
     seen: Set["tuple"] = set()
@@ -291,32 +382,42 @@ def _resolve_data_spawns(
             if base in behavior_tables:
                 for model, spawned in behavior_tables[base]:
                     for owner in sorted(func_behaviors.get(fn.name, ())):
-                        emit(owner, model, spawned, base, fn, call.line)
+                        if gate(owner, call) is None:
+                            emit(owner, model, spawned, base, fn, call.line)
                 continue
             # B/C: the behavior is a parameter -> resolve from the call sites.
             if base in fn.params:
                 idx = fn.params.index(base)
-                for caller, cargs in callers.get(fn.name, ()):
-                    if idx >= len(cargs):
+                for caller, site in callers.get(fn.name, ()):
+                    if idx >= len(site.args):
                         continue
-                    passed = cargs[idx]
+                    passed = site.args[idx]
                     source = "arg" if _BEHAVIOR_ID.fullmatch(passed) else passed
                     for model, spawned in _resolve_value(
-                        passed, cargs, behavior_tables
+                        passed, site.args, behavior_tables
                     ):
                         for owner in sorted(func_behaviors.get(caller, ())):
-                            emit(owner, model, spawned, source, fn, call.line)
+                            if gate(owner, site) is None and gate(owner, call) is None:
+                                emit(owner, model, spawned, source, fn, call.line)
     return sorted(rows, key=lambda r: (r.behavior_name, r.spawned_behavior))
 
 
 def parse_behavior_calls(
-    repo: Path, root_to_behaviors: Dict[str, List[str]]
+    repo: Path,
+    root_to_behaviors: Dict[str, List[str]],
+    script_variants: Optional[Dict[str, List[str]]] = None,
+    constants: Optional[Dict[str, int]] = None,
 ) -> ParsedBehaviorCode:
     """Build the behavior_call backbone (and resolved data-spawns) from the C.
 
     ``root_to_behaviors`` maps each ``CALL_NATIVE`` function name to the
     behavior(s) that name it (derived from the parsed behavior command stream).
+    ``script_variants`` holds the values a behavior's script SET_INTs its variant
+    byte to (see VARIANT_FIELD), and ``constants`` resolves the names of those
+    values; together they refute branches meant for a sibling behavior.
     """
+    script_variants = script_variants or {}
+    constants = constants or {}
     behaviors_dir = repo.joinpath(*BEHAVIOR_SUBDIR)
     if not behaviors_dir.is_dir():
         return ParsedBehaviorCode([], [])
@@ -327,6 +428,7 @@ def parse_behavior_calls(
     funcs: Dict[str, Func] = {}
     action_tables: Dict[str, List[str]] = {}
     behavior_tables: Dict[str, List["tuple"]] = {}
+    assignments: Dict[str, List[VariantAssignment]] = {}
     for path in sorted(behaviors_dir.glob("*.inc.c")):
         rel = path.relative_to(repo).as_posix()
         tree = get_parser().parse(path.read_bytes())
@@ -334,6 +436,7 @@ def parse_behavior_calls(
             funcs[fn.name] = fn
         action_tables.update(_action_tables_from_tree(tree))
         behavior_tables.update(_behavior_tables_from_tree(tree))
+        assignments.update(_variant_assignments(tree))
     recursion_set = set(funcs)
 
     # 2. A few CALL_NATIVE roots live outside behaviors/ (menu/cutscene/mario
@@ -358,15 +461,47 @@ def parse_behavior_calls(
                 recursion_set.add(fn.name)
 
     # 3. Reachability: attribute every function reached from a root to that
-    #    root's behavior(s).
+    #    root's behavior(s). A behavior that always has the same variant byte does
+    #    not follow a call guarded by another one.
+    roots: Dict[str, List[str]] = {}
+    for root, owners in root_to_behaviors.items():
+        if root in funcs:  # else an engine-helper "root" with no parsed body
+            for behavior in owners:
+                roots.setdefault(behavior, []).append(root)
+
+    def variant_of(behavior: str) -> Optional[int]:
+        reached: Set[str] = set()
+        for root in roots[behavior]:
+            reached |= reachable(
+                root, funcs, recursion_set, action_tables, _DISPATCHERS
+            )
+        in_script = script_variants.get(behavior, [])
+        in_c = [a for name in reached for a in assignments.get(name, ())]
+        always = bool(in_script) or any(
+            a.unconditional
+            for root in roots[behavior]
+            for a in assignments.get(root, ())
+        )
+        values = {_int_value(v, constants) for v in in_script}
+        values |= {_int_value(a.value, constants) for a in in_c}
+        return next(iter(values)) if always and len(values) == 1 else None
+
+    variants = {behavior: variant_of(behavior) for behavior in roots}
+
+    def gate(behavior: str, call: Call) -> Optional[str]:
+        return _refuting_guard(call, variants.get(behavior), constants or {})
+
     func_behaviors: Dict[str, Set[str]] = {}
-    for root, behaviors in root_to_behaviors.items():
-        if root not in funcs:
-            continue  # engine-helper "root" with no parsed body, or a macro
-        for reached in reachable(
-            root, funcs, recursion_set, action_tables, _DISPATCHERS
-        ):
-            func_behaviors.setdefault(reached, set()).update(behaviors)
+    for behavior, behavior_roots in roots.items():
+
+        def follow(call: Call, behavior: str = behavior) -> bool:
+            return gate(behavior, call) is None
+
+        for root in behavior_roots:
+            for reached in reachable(
+                root, funcs, recursion_set, action_tables, _DISPATCHERS, follow
+            ):
+                func_behaviors.setdefault(reached, set()).add(behavior)
 
     # 4. Emit one row per (behavior, call site), ordered for a stable database.
     rows: List[SM64BehaviorCall] = []
@@ -384,8 +519,9 @@ def parse_behavior_calls(
                         args_json=json.dumps(call.args),
                         file=fn.file,
                         line=call.line,
+                        gated_by=gate(behavior, call),
                     )
                 )
 
-    data_spawns = _resolve_data_spawns(funcs, func_behaviors, behavior_tables)
+    data_spawns = _resolve_data_spawns(funcs, func_behaviors, behavior_tables, gate)
     return ParsedBehaviorCode(rows, data_spawns)
