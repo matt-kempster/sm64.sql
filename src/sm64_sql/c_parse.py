@@ -51,6 +51,7 @@ class Func:
     calls: List[Call] = field(default_factory=list)
     params: List[Optional[str]] = field(default_factory=list)
     line: int = 0  # 1-based line of the definition (provenance)
+    is_static: bool = False  # file-local: only callable from its own file
 
 
 _parser: Optional[Parser] = None
@@ -185,6 +186,14 @@ def collect_calls(body) -> List[Call]:
     return calls
 
 
+def is_static(node) -> bool:
+    """Whether a function_definition has file scope (``static``)."""
+    return any(
+        child.type == "storage_class_specifier" and child.text == b"static"
+        for child in node.children
+    )
+
+
 def functions_from_tree(tree, rel: str) -> List[Func]:
     funcs: List[Func] = []
 
@@ -200,6 +209,7 @@ def functions_from_tree(tree, rel: str) -> List[Func]:
                         collect_calls(body),
                         function_params(node),
                         node.start_point[0] + 1,
+                        is_static(node),
                     )
                 )
             return  # C has no nested function definitions

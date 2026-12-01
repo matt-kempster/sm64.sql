@@ -358,6 +358,17 @@ def test_behavior_call_relations_over_real_data(conn):
     }
     assert "bhvExplosion" in bobomb
 
+    # Toad's star is spawned by a static helper in mario_misc.c, reached from a
+    # CALL_NATIVE root outside behaviors/.
+    toad = {
+        row[0]
+        for row in cur.execute(
+            "SELECT spawned_behavior FROM behavior_all_spawns "
+            "WHERE behavior_name = 'bhvToadMessage'"
+        ).fetchall()
+    }
+    assert "bhvSpawnedStarNoLevelExit" in toad
+
     # Action-table dispatch recovered: the exclamation box reaches the action
     # functions behind cur_obj_call_action_function(sExclamationBoxActions), one
     # of which spawns the rotating "!" mark.

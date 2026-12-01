@@ -117,6 +117,25 @@ def test_external_root_outside_behaviors_dir(tmp_path: Path):
     )
 
 
+def test_external_root_recurses_into_its_static_helpers(tmp_path: Path):
+    # Like Toad: the loop lives in mario_misc.c and the star is spawned by a
+    # file-local helper. A shared (non-static) function in that file stays a leaf.
+    _behaviors_dir(tmp_path).joinpath("spawn.inc.c").write_text(
+        "void bhv_spawn_star(s32 i) {\n"
+        "    spawn_object(o, MODEL_STAR, bhvStar);\n"
+        "}\n"
+    )
+    tmp_path.joinpath("src", "game", "mario_misc.c").write_text(
+        "static void toad_talking(void) { bhv_spawn_star(0); }\n"
+        "void shared(void) { spawn_object(o, MODEL_SMOKE, bhvSmoke); }\n"
+        "void bhv_toad_loop(void) { toad_talking(); shared(); }\n"
+    )
+    rows = parse_behavior_calls(tmp_path, {"bhv_toad_loop": ["bhvToad"]}).calls
+    spawned = {a for r in rows if r.call == "spawn_object" for a in r.args.split(", ")}
+    assert "bhvStar" in spawned
+    assert "bhvSmoke" not in spawned
+
+
 def test_action_function_table_is_followed(tmp_path: Path):
     # The common SM64 idiom: a loop dispatches per-frame logic through a
     # function-pointer table via cur_obj_call_action_function. Reachability must

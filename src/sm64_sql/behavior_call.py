@@ -337,8 +337,11 @@ def parse_behavior_calls(
     recursion_set = set(funcs)
 
     # 2. A few CALL_NATIVE roots live outside behaviors/ (menu/cutscene/mario
-    #    loops). Parse just their files so they are entry points too; we capture
-    #    their direct calls but do not recurse into their file-local helpers.
+    #    loops). Parse just their files so they are entry points too, and recurse
+    #    into their file-local (static) helpers: those can only be reached from
+    #    that file, so they are the root's own code -- Toad's star is spawned in
+    #    toad_message_talking, a static helper of bhv_toad_message_loop. The
+    #    files' other functions are shared engine code and stay leaves.
     external = set(root_to_behaviors) - recursion_set
     for path in _files_defining(repo, external):
         rel = path.relative_to(repo).as_posix()
@@ -346,8 +349,13 @@ def parse_behavior_calls(
         action_tables.update(_action_tables_from_tree(tree))
         behavior_tables.update(_behavior_tables_from_tree(tree))
         for fn in functions_from_tree(tree, rel):
-            if fn.name in external and fn.name not in funcs:
+            if fn.name in funcs:
+                continue
+            if fn.name in external:
                 funcs[fn.name] = fn
+            elif fn.is_static:
+                funcs[fn.name] = fn
+                recursion_set.add(fn.name)
 
     # 3. Reachability: attribute every function reached from a root to that
     #    root's behavior(s).
