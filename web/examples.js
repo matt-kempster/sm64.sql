@@ -88,11 +88,22 @@ ORDER BY group_name, action_name;`,
   {
     title: "Transitions hidden in runtime values",
     sql: `-- mario_action_data_transition recovers transitions whose destination is
--- a runtime value: a land action forwarded into a helper, or a ternary branch --
--- invisible to a literal scan of the call site. Tagged by how it was resolved.
+-- a runtime value: a land action forwarded into a helper, a ternary branch, a
+-- landing table -- invisible to a literal scan of the call site. Tagged by the
+-- value it was resolved from.
 SELECT action_name, to_action, source, file, line
 FROM mario_action_data_transition
+WHERE gated_by IS NULL
 ORDER BY action_name;`,
+  },
+  {
+    title: "What can each object do to Mario?",
+    sql: `-- mario_action_entry: actions set from outside Mario's own handlers. Here, by
+-- the object he touches: the interaction type and the actions it can put him in.
+SELECT trigger, group_concat(DISTINCT to_action) AS actions
+FROM mario_action_entry
+WHERE origin = 'interaction' AND trigger IS NOT NULL
+GROUP BY trigger;`,
   },
   {
     title: "What sound does each object make?",

@@ -31,6 +31,7 @@ from sm64_sql.mario_action import (
     SM64MarioAction,
     SM64MarioActionCall,
     SM64MarioActionDataTransition,
+    SM64MarioActionEntry,
     parse_mario_actions,
 )
 from sm64_sql.mario_animation import SM64MarioAnimation, parse_mario_animations
@@ -84,6 +85,7 @@ class SM64Everything:
     sm64_mario_actions: List[SM64MarioAction]
     sm64_mario_action_calls: List[SM64MarioActionCall]
     sm64_mario_action_data_transitions: List[SM64MarioActionDataTransition]
+    sm64_mario_action_entries: List[SM64MarioActionEntry]
     sm64_camera_triggers: List[SM64CameraTrigger]
     sm64_save_structs: List[SM64SaveStruct]
     sm64_save_fields: List[SM64SaveField]
@@ -126,6 +128,7 @@ ENTITY_TABLES: List[Tuple[str, Type[Any], str]] = [
         SM64MarioActionDataTransition,
         "sm64_mario_action_data_transitions",
     ),
+    ("mario_action_entry", SM64MarioActionEntry, "sm64_mario_action_entries"),
     ("camera_trigger", SM64CameraTrigger, "sm64_camera_triggers"),
     ("save_struct", SM64SaveStruct, "sm64_save_structs"),
     ("save_field", SM64SaveField, "sm64_save_fields"),
@@ -282,6 +285,10 @@ TABLE_KEYS: Dict[str, TableKeys] = {
             _fk("action_name", "mario_action", "action_name"),
             _fk("to_action", "mario_action", "action_name"),
         )
+    ),
+    # Set from outside any handler, so only the destination is a node.
+    "mario_action_entry": TableKeys(
+        foreign_keys=(_fk("to_action", "mario_action", "action_name"),)
     ),
     # ---- camera trigger zones (spatial, overlaid on the Map tab) ----
     # level is the folder that wires the table in, NULL for a defined-but-unused
@@ -561,36 +568,57 @@ ENTITY_VIEWS: List[Tuple[str, str]] = [
     # disproves -- a transition inside a flag-gated switch case (e.g.
     # set_mario_action(ACT_START_HANGING) under case AIR_STEP_GRABBED_CEILING)
     # attributed to a source whose handler never passes the gating flag
-    # (AIR_STEP_CHECK_HANG). Excluded from mario_transition; kept here, visible.
+    # (AIR_STEP_CHECK_HANG). Excluded from mario_transition; kept here, visible,
+    # unless the same edge is real by another route.
     (
         "mario_transition_refuted",
         """
         CREATE VIEW mario_transition_refuted AS
-        SELECT DISTINCT action_name, target AS to_action, gated_by
-        FROM mario_action_call
-        WHERE gated_by IS NOT NULL
+        SELECT action_name, to_action, gated_by FROM (
+            SELECT action_name, target AS to_action, gated_by
+            FROM mario_action_call WHERE gated_by IS NOT NULL
+            UNION
+            SELECT action_name, to_action, gated_by
+            FROM mario_action_data_transition WHERE gated_by IS NOT NULL
+        ) r
+        WHERE NOT EXISTS (
+            SELECT 1 FROM mario_all_transitions t
+            WHERE t.action_name = r.action_name AND t.to_action = r.to_action
+        )
         ORDER BY to_action, action_name
         """,
     ),
-    # Completeness audit: setter calls whose target is NOT a literal action -- a
-    # forwarded parameter (endAction, landAction) or a table/struct field
-    # (landingAction->endAction). These are real transitions whose destination is
-    # only known at runtime; the visible residue, most-frequent first.
+    # Completeness audit: transition sites whose target is neither a literal action
+    # nor resolvable to one (mario_action_data_transition). The visible residue,
+    # most-frequent first.
     (
         "mario_action_call_unclassified",
         """
         CREATE VIEW mario_action_call_unclassified AS
         SELECT target, COUNT(*) AS n
         FROM mario_action_call
-        WHERE target IS NOT NULL
-          AND target NOT IN (SELECT action_name FROM mario_action)
+        WHERE target IS NOT NULL AND NOT resolved
         GROUP BY target
         ORDER BY n DESC, target
         """,
     ),
+    # Completeness audit: actions nothing is known to lead to -- no transition
+    # (other than from itself) and no entry. What is left is the zero state and
+    # code the game never runs.
+    (
+        "mario_action_unreached",
+        """
+        CREATE VIEW mario_action_unreached AS
+        SELECT action_name FROM mario_action
+        WHERE action_name NOT IN (SELECT to_action FROM mario_all_transitions
+                                  WHERE action_name <> to_action)
+          AND action_name NOT IN (SELECT to_action FROM mario_action_entry)
+        ORDER BY action_name
+        """,
+    ),
     # The complete transition graph: the literal-target edges (mario_transition)
     # plus the runtime ones resolved to a literal action (forwarded land actions,
-    # ternary branches) that the literal view cannot see. Deduplicated to one row
+    # ternaries, landing tables) that the literal view cannot see. Deduplicated to one row
     # per (source, destination). The Actions tab reads this.
     (
         "mario_all_transitions",
@@ -599,6 +627,7 @@ ENTITY_VIEWS: List[Tuple[str, str]] = [
         SELECT action_name, to_action FROM mario_transition
         UNION
         SELECT action_name, to_action FROM mario_action_data_transition
+        WHERE gated_by IS NULL
         """,
     ),
     # ----- camera trigger zones (camera_trigger backbone) -----
@@ -883,6 +912,7 @@ def parse_repo(repo: Path) -> SM64Everything:
     sm64_mario_actions = parsed_mario_actions.actions
     sm64_mario_action_calls = parsed_mario_actions.calls
     sm64_mario_action_data_transitions = parsed_mario_actions.data_transitions
+    sm64_mario_action_entries = parsed_mario_actions.entries
     # Camera trigger zones: world-space boxes that switch the camera's behaviour
     # while Mario is inside them. Overlaid on the Map tab. The defined-but-unused
     # sCamBOB table is captured too (its rows resolve to level = NULL).
@@ -932,6 +962,7 @@ def parse_repo(repo: Path) -> SM64Everything:
         sm64_mario_actions=sm64_mario_actions,
         sm64_mario_action_calls=sm64_mario_action_calls,
         sm64_mario_action_data_transitions=sm64_mario_action_data_transitions,
+        sm64_mario_action_entries=sm64_mario_action_entries,
         sm64_camera_triggers=sm64_camera_triggers,
         sm64_save_structs=sm64_save_structs,
         sm64_save_fields=sm64_save_fields,

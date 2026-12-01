@@ -43,6 +43,7 @@ class Call:
     line: int
     condition: Optional[str] = None  # nearest enclosing if-guard (None if none)
     guards: List[str] = field(default_factory=list)  # every one, innermost first
+    case: Optional[str] = None  # labels of the enclosing switch case, if any
 
 
 @dataclass
@@ -126,7 +127,7 @@ def function_params(node) -> List[Optional[str]]:
     return params
 
 
-def _guard_conditions(call_node) -> List[str]:
+def guard_conditions(call_node) -> List[str]:
     """The conditions under which ``call_node`` runs: every enclosing ``if``,
     innermost first.
 
@@ -156,6 +157,31 @@ def _guard_conditions(call_node) -> List[str]:
     return guards
 
 
+def case_label(node) -> Optional[str]:
+    """The ``case`` labels ``node`` runs under, or None outside a switch.
+
+    Empty cases that fall through to it are included: ``A | B``. The ``default``
+    branch reads ``default``.
+    """
+    while node is not None and node.type != "function_definition":
+        if node.type == "case_statement":
+            labels = [_label(node)]
+            prev = node.prev_named_sibling
+            while prev is not None and prev.type == "case_statement":
+                if any(c.type != "comment" for c in prev.named_children[1:]):
+                    break  # has a body of its own
+                labels.insert(0, _label(prev))
+                prev = prev.prev_named_sibling
+            return " | ".join(labels)
+        node = node.parent
+    return None
+
+
+def _label(case) -> str:
+    value = case.child_by_field_name("value")
+    return value.text.decode() if value is not None else "default"
+
+
 def collect_calls(body) -> List[Call]:
     """Every ``call_expression`` in a function body, in source (pre-order)."""
     calls: List[Call] = []
@@ -172,7 +198,7 @@ def collect_calls(body) -> List[Call]:
                     for child in arg_list.named_children
                     if child.type != "comment"
                 ]
-                guards = _guard_conditions(node)
+                guards = guard_conditions(node)
                 calls.append(
                     Call(
                         fn.text.decode(),
@@ -180,6 +206,7 @@ def collect_calls(body) -> List[Call]:
                         node.start_point[0] + 1,
                         guards[0] if guards else None,
                         guards,
+                        case_label(node),
                     )
                 )
         for child in node.children:

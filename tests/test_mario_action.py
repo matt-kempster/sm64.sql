@@ -475,11 +475,11 @@ def test_reachability_and_setter_leaf(tmp_path: Path):
     assert not any(src == "ACT_TURNING_AROUND" for src, _ in edges)
 
 
-def test_forwarded_target_is_residue(tmp_path: Path):
+def test_computed_target_stays_on_the_backbone(tmp_path: Path):
     parsed = parse_mario_actions(_fake_repo(tmp_path))
     names = {a.action_name for a in parsed.actions}
-    # act_decelerating sets a forwarded local (endAction), not a literal action:
-    # it is captured in the backbone but is not a resolved edge.
+    # act_decelerating sets a local (endAction), not a literal action: the backbone
+    # keeps it as written, and says whether it could be resolved.
     residue = {c.target for c in parsed.calls if c.target and c.target not in names}
     assert "endAction" in residue
     assert ("ACT_DECELERATING", "endAction") in {
@@ -498,8 +498,250 @@ def test_data_transitions_resolve_forwarded_and_expr(tmp_path: Path):
     assert ("ACT_DECELERATING", "ACT_BRAKING") in dt
     assert ("ACT_DECELERATING", "ACT_IDLE") in dt
     assert dt[("ACT_DECELERATING", "ACT_BRAKING")].source == "expr"
-    # The unresolved local (endAction) is NOT promoted to a resolved edge.
-    assert ("ACT_DECELERATING", "ACT_WALKING") not in dt
+    # A local resolves to what it was assigned.
+    assert dt[("ACT_DECELERATING", "ACT_WALKING")].source == "endAction"
     # Data transitions never duplicate a literal edge: ACT_WALKING -> ACT_IDLE is
     # already literal (via common_moving_cancels), so it is not re-emitted here.
     assert ("ACT_WALKING", "ACT_IDLE") not in dt
+
+
+# --- computed destinations: landing tables, callbacks, returns, entries --------
+_TARGET_HEADER = """\
+#define ACT_GROUP_MASK     0x000001C0
+#define ACT_GROUP_MOVING   /* 0x00000040 */ (1 << 6)
+#define ACT_FLAG_MOVING    /* 0x00000400 */ (1 << 10)
+#define ACT_FLAG_AIR       /* 0x00000800 */ (1 << 11)
+#define ACT_UNINITIALIZED  0x00000000 // zero
+#define ACT_JUMP_LAND      0x00000440 // moving
+#define ACT_DOUBLE_LAND    0x00000441 // moving
+#define ACT_LAND_STOP      0x00000442 // moving
+#define ACT_DOUBLE_STOP    0x00000443 // moving
+#define ACT_DOUBLE_JUMP    0x00000444 // moving
+#define ACT_TRIPLE_JUMP    0x00000445 // moving
+#define ACT_PUNCHING       0x00000046 // not moving
+#define ACT_IDLE           0x00000047 // not moving
+#define ACT_WALKING        0x00000448 // moving
+#define ACT_TORNADO        0x00000449 // moving
+#define ACT_SOFT_KB        0x0000044A // moving
+#define ACT_HARD_KB        0x0000044B // moving
+#define ACT_BEGIN_SLIDING  0x0000044C // moving
+#define ACT_BUTT_SLIDE     0x0000044D // moving
+#define ACT_SPAWN          0x0000044E // moving
+#define ACT_DIVE_SLIDE     0x00000450 // moving
+#define ACT_SLIDE          0x00000451 // moving
+#define ACT_GRAB           0x00000452 // moving
+#define ACT_AIR_GRAB       0x00000453 // moving
+#define ACT_NOWHERE        0x0000044F // moving
+"""
+
+_TARGET_MARIO_C = """\
+static u32 set_mario_action_moving(struct MarioState *m, u32 action, u32 actionArg) {
+    switch (action) {
+        case ACT_BEGIN_SLIDING:
+            action = ACT_BUTT_SLIDE;
+            break;
+    }
+    return action;
+}
+
+u32 set_mario_action(struct MarioState *m, u32 action, u32 actionArg) {
+    m->action = action;
+    return TRUE;
+}
+
+s32 set_jumping_action(struct MarioState *m, u32 action, u32 actionArg) {
+    return set_mario_action(m, action, actionArg);
+}
+
+s32 set_triple_jump_action(struct MarioState *m, u32 action, u32 actionArg) {
+    return set_mario_action(m, ACT_TRIPLE_JUMP, 0);
+}
+"""
+
+_TARGET_MOVING_C = """\
+struct LandingAction {
+    s16 numFrames;
+    u32 endAction;
+    u32 aPressedAction;
+};
+
+struct LandingAction sJumpLand = { 4, ACT_LAND_STOP, ACT_DOUBLE_JUMP };
+struct LandingAction sDoubleLand = { 4, ACT_DOUBLE_STOP, ACT_UNINITIALIZED };
+
+s32 common_landing_cancels(struct MarioState *m, struct LandingAction *landingAction,
+                           s32 (*setAPressAction)(struct MarioState *, u32, u32)) {
+    if (m->input & INPUT_A_PRESSED) {
+        return setAPressAction(m, landingAction->aPressedAction, 0);
+    }
+    return set_mario_action(m, landingAction->endAction, 0);
+}
+
+s32 act_jump_land(struct MarioState *m) {
+    return common_landing_cancels(m, &sJumpLand, set_jumping_action);
+}
+
+s32 act_double_land(struct MarioState *m) {
+    return common_landing_cancels(m, &sDoubleLand, set_triple_jump_action);
+}
+
+s32 act_punching(struct MarioState *m) {
+    u32 endAction;
+    if (m->action & ACT_FLAG_MOVING) {
+        endAction = ACT_WALKING;
+    } else {
+        endAction = ACT_IDLE;
+    }
+    set_mario_action(m, endAction, 0);
+    m->action = ACT_BEGIN_SLIDING;
+    set_mario_action(m, o->oUnknowable, 0);
+    return FALSE;
+}
+
+void check_grab(struct MarioState *m) {
+    set_mario_action(m, (m->action & ACT_FLAG_AIR) ? ACT_AIR_GRAB : ACT_GRAB, 0);
+}
+
+s32 act_dive_slide(struct MarioState *m) {
+    if (is_anim_at_end(m)) {
+        set_mario_action(m, ACT_IDLE, 0);
+    }
+    check_grab(m);
+    return FALSE;
+}
+
+s32 act_slide(struct MarioState *m) {
+    if (is_anim_at_end(m)) {
+        set_mario_action(m, ACT_IDLE, 0);
+        return TRUE;
+    }
+    check_grab(m);
+    return FALSE;
+}
+
+s32 mario_execute_moving_action(struct MarioState *m) {
+    s32 cancel;
+    switch (m->action) {
+        case ACT_JUMP_LAND:   cancel = act_jump_land(m);   break;
+        case ACT_DOUBLE_LAND: cancel = act_double_land(m); break;
+        case ACT_PUNCHING:    cancel = act_punching(m);    break;
+        case ACT_DIVE_SLIDE:  cancel = act_dive_slide(m);  break;
+        case ACT_SLIDE:       cancel = act_slide(m);       break;
+    }
+    return cancel;
+}
+"""
+
+_TARGET_INTERACTION_C = """\
+static struct InteractionHandler sInteractionHandlers[] = {
+    { INTERACT_TORNADO, interact_tornado },
+    { INTERACT_DAMAGE,  interact_damage },
+    { INTERACT_SPIKES,  interact_damage },
+};
+
+static u32 sKnockbackActions[][2] = { { ACT_SOFT_KB, ACT_HARD_KB } };
+
+u32 determine_knockback_action(struct MarioState *m) {
+    u32 bonkAction = sKnockbackActions[i][j];
+    return bonkAction;
+}
+
+u32 interact_tornado(struct MarioState *m, u32 interactType, struct Object *o) {
+    return set_mario_action(m, ACT_TORNADO, 0);
+}
+
+u32 interact_damage(struct MarioState *m, u32 interactType, struct Object *o) {
+    return set_mario_action(m, determine_knockback_action(m), 0);
+}
+"""
+
+_TARGET_LEVEL_C = """\
+void set_mario_initial_action(struct MarioState *m, u32 spawnType) {
+    switch (spawnType) {
+        case MARIO_SPAWN_A:
+        case MARIO_SPAWN_B:
+            set_mario_action(m, ACT_SPAWN, 0);
+            break;
+    }
+}
+"""
+
+
+def _target_repo(tmp_path: Path) -> Path:
+    (tmp_path / "include").mkdir()
+    (tmp_path / "include" / "sm64.h").write_text(_TARGET_HEADER)
+    game = tmp_path / "src" / "game"
+    game.mkdir(parents=True)
+    (game / "mario.c").write_text(_TARGET_MARIO_C)
+    (game / "mario_actions_moving.c").write_text(_TARGET_MOVING_C)
+    (game / "interaction.c").write_text(_TARGET_INTERACTION_C)
+    (game / "level_update.c").write_text(_TARGET_LEVEL_C)
+    return tmp_path
+
+
+def test_landing_tables_and_callbacks_resolve_per_caller(tmp_path: Path):
+    parsed = parse_mario_actions(_target_repo(tmp_path))
+    edges = {
+        (d.action_name, d.to_action)
+        for d in parsed.data_transitions
+        if d.gated_by is None
+    } | {(c.action_name, c.target) for c in parsed.calls if c.gated_by is None}
+    # Each landing gets its own table's fields, not its sibling's.
+    assert ("ACT_JUMP_LAND", "ACT_LAND_STOP") in edges
+    assert ("ACT_DOUBLE_LAND", "ACT_DOUBLE_STOP") in edges
+    assert ("ACT_JUMP_LAND", "ACT_DOUBLE_STOP") not in edges
+    # The function-pointer setter: the plain one uses the table's action...
+    assert ("ACT_JUMP_LAND", "ACT_DOUBLE_JUMP") in edges
+    # ...the triple-jump one ignores it and picks its own.
+    assert ("ACT_DOUBLE_LAND", "ACT_TRIPLE_JUMP") in edges
+    assert ("ACT_JUMP_LAND", "ACT_TRIPLE_JUMP") not in edges
+    # The zero state is never a destination.
+    assert not any(to == "ACT_UNINITIALIZED" for _, to in edges)
+
+
+def test_direct_write_remap_and_residue(tmp_path: Path):
+    parsed = parse_mario_actions(_target_repo(tmp_path))
+    # m->action = X is a transition too.
+    assert ("ACT_PUNCHING", "m->action =", "ACT_BEGIN_SLIDING") in {
+        (c.action_name, c.call, c.target) for c in parsed.calls
+    }
+    # ACT_BEGIN_SLIDING has no handler: the setter turns it into a real slide.
+    dt = {(d.action_name, d.to_action): d for d in parsed.data_transitions}
+    assert dt[("ACT_BEGIN_SLIDING", "ACT_BUTT_SLIDE")].source == "set_mario_action"
+    # A value from the object's memory cannot be followed: visible residue.
+    assert {c.target for c in parsed.calls if not c.resolved} == {"o->oUnknowable"}
+
+
+def test_guarded_local_is_refuted_by_the_source_flags(tmp_path: Path):
+    parsed = parse_mario_actions(_target_repo(tmp_path))
+    dt = {(d.action_name, d.to_action): d for d in parsed.data_transitions}
+    # ACT_PUNCHING is not a moving action, so only the else branch can run.
+    assert dt[("ACT_PUNCHING", "ACT_IDLE")].gated_by is None
+    assert dt[("ACT_PUNCHING", "ACT_WALKING")].gated_by == "ACT_FLAG_MOVING"
+
+
+def test_flags_are_not_tested_after_the_action_changed(tmp_path: Path):
+    parsed = parse_mario_actions(_target_repo(tmp_path))
+    dt = {(d.action_name, d.to_action): d for d in parsed.data_transitions}
+    # act_slide returns after changing the action, so check_grab sees ACT_SLIDE.
+    assert dt[("ACT_SLIDE", "ACT_GRAB")].gated_by is None
+    assert dt[("ACT_SLIDE", "ACT_AIR_GRAB")].gated_by == "ACT_FLAG_AIR"
+    # act_dive_slide carries on, so it may see another action's flags.
+    assert dt[("ACT_DIVE_SLIDE", "ACT_AIR_GRAB")].gated_by is None
+
+
+def test_entries_from_outside_the_handlers(tmp_path: Path):
+    parsed = parse_mario_actions(_target_repo(tmp_path))
+    entries = {(e.to_action, e.origin, e.trigger) for e in parsed.entries}
+    assert entries == {
+        ("ACT_TORNADO", "interaction", "INTERACT_TORNADO"),
+        # A knockback table, read through a helper's return value, for each
+        # interaction type dispatched to the handler.
+        ("ACT_SOFT_KB", "interaction", "INTERACT_DAMAGE"),
+        ("ACT_SOFT_KB", "interaction", "INTERACT_SPIKES"),
+        ("ACT_HARD_KB", "interaction", "INTERACT_DAMAGE"),
+        ("ACT_HARD_KB", "interaction", "INTERACT_SPIKES"),
+        # A warp, with the switch labels that fall through to it.
+        ("ACT_SPAWN", "level_update", "MARIO_SPAWN_A | MARIO_SPAWN_B"),
+    }
+    # An entry has no source action, so it adds no edge.
+    assert "ACT_TORNADO" not in {d.to_action for d in parsed.data_transitions}

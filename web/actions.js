@@ -81,10 +81,11 @@
     const cond = new Map();
     rowsOf(`
       SELECT action_name AS s, target AS d, condition AS c FROM mario_action_call
-      WHERE target IN (SELECT action_name FROM mario_action) AND condition IS NOT NULL
+      WHERE target IN (SELECT action_name FROM mario_action)
+        AND condition IS NOT NULL AND gated_by IS NULL
       UNION
       SELECT action_name, to_action, condition FROM mario_action_data_transition
-      WHERE condition IS NOT NULL`).forEach((r) => {
+      WHERE condition IS NOT NULL AND gated_by IS NULL`).forEach((r) => {
       const k = r.s + "\t" + r.d;
       if (!cond.has(k)) cond.set(k, r.c);
     });
@@ -462,6 +463,7 @@
     rowsOf(`
       SELECT target d, condition c, file, line FROM mario_action_call
       WHERE action_name='${A}' AND target IN (SELECT action_name FROM mario_action)
+        AND gated_by IS NULL
       ORDER BY target, line`).forEach((r) => {
       if (outSeen.has(r.d)) return;
       outSeen.add(r.d);
@@ -470,7 +472,7 @@
     rowsOf(`
       SELECT to_action d, source, condition c, file, line
       FROM mario_action_data_transition
-      WHERE action_name='${A}' ORDER BY to_action`).forEach((r) => {
+      WHERE action_name='${A}' AND gated_by IS NULL ORDER BY to_action`).forEach((r) => {
       if (outSeen.has(r.d)) return;
       outSeen.add(r.d);
       out.push(
@@ -486,27 +488,35 @@
     const incCond = new Map();
     rowsOf(`
       SELECT action_name s, condition c FROM mario_action_call
-      WHERE target='${A}' AND condition IS NOT NULL
+      WHERE target='${A}' AND condition IS NOT NULL AND gated_by IS NULL
       UNION
       SELECT action_name, condition FROM mario_action_data_transition
-      WHERE to_action='${A}' AND condition IS NOT NULL`).forEach((r) => {
+      WHERE to_action='${A}' AND condition IS NOT NULL AND gated_by IS NULL`).forEach((r) => {
       if (!incCond.has(r.s)) incCond.set(r.s, r.c);
     });
     const inc = rowsOf(
       `SELECT DISTINCT action_name s FROM mario_all_transitions WHERE to_action='${A}' ORDER BY action_name`
     ).map((r) => goto(r.s) + guard(incCond.get(r.s)));
 
-    // Genuinely-unresolved transitions: a struct-table landing or a computed
-    // target we cannot pin to a literal action -- shown honestly, not hidden.
-    // (Excludes targets resolved above: literals in expressions and the
-    // forwarded params that became a source pill.)
+    // Set from outside any action's handler: an object Mario touches, a warp, the
+    // floor. One line per place, with everything that triggers it.
+    const entries = rowsOf(`
+      SELECT group_concat(DISTINCT trigger) t, origin, condition c, file, line
+      FROM mario_action_entry WHERE to_action='${A}'
+      GROUP BY origin, condition, file, line ORDER BY origin, line`).map(
+      (r) =>
+        `<span class="src">${escapeHtml(
+          (r.t || r.origin).split(",").join(", ")
+        )}</span>` +
+        guard(r.c) +
+        src(r.file, r.line)
+    );
+
+    // Genuinely-unresolved transitions: a computed target we cannot pin to a
+    // literal action -- shown honestly, not hidden.
     const runtime = rowsOf(`
       SELECT DISTINCT target t, file, line FROM mario_action_call
-      WHERE action_name='${A}' AND target IS NOT NULL
-        AND target NOT IN (SELECT action_name FROM mario_action)
-        AND target NOT GLOB '*ACT_*'
-        AND target NOT IN (
-          SELECT source FROM mario_action_data_transition WHERE action_name='${A}')
+      WHERE action_name='${A}' AND target IS NOT NULL AND NOT resolved
       ORDER BY target`).map(
       (r) => `<span class="src">${escapeHtml(r.t)}</span>${src(r.file, r.line)}`
     );
@@ -534,6 +544,7 @@
       `<section><h4>Handler</h4><ul><li>${handlerLine}</li></ul></section>` +
       listSection("Transitions to", out) +
       listSection("Reached from", inc) +
+      listSection("Entered from outside", entries) +
       listSection("Runtime target (unresolved)", runtime);
 
     const box = el("act-dossier");

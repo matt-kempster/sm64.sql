@@ -9,7 +9,7 @@ reads those source files and writes the equivalent rows into a SQLite database,
 so questions like "which objects appear only in act 1?", "what music plays in
 each course?", or "where does each painting warp to?" become one-line queries.
 
-It currently populates 30 tables (plus 17 derived views) spanning placed
+It currently populates 32 tables (plus 20 derived views) spanning placed
 objects, models and per-level model loads, behaviors and their command scripts
 and native C code, levels/courses/areas, warps, camera-trigger zones, dialog,
 music, animations, sounds, the in-game course and star names, and the named
@@ -82,8 +82,9 @@ Pages on every push to `master`. See [`web/README.md`](web/README.md).
 | `behavior_call` | `src/game/behaviors/*.inc.c` | `behavior_name`, `function`, `seq`, `call`, `args`, `args_json`, `file`, `line`, `gated_by` |
 | `behavior_data_spawn` | `src/game/behaviors/*.inc.c` | `behavior_name`, `spawned_behavior`, `spawned_model`, `source`, `function`, `file`, `line` |
 | `mario_action` | `include/sm64.h` + `src/game/mario*.c` | `action_name`, `id` (hex), `group_name`, `flags_json`, `handler`, `file`, `line` |
-| `mario_action_call` | `src/game/mario*.c` | `action_name`, `function`, `seq`, `call`, `target`, `condition`, `args`, `args_json`, `file`, `line` |
-| `mario_action_data_transition` | `src/game/mario*.c` | `action_name`, `to_action`, `source`, `condition`, `function`, `file`, `line` |
+| `mario_action_call` | `src/game/mario*.c` | `action_name`, `function`, `seq`, `call`, `target`, `condition`, `args`, `args_json`, `file`, `line`, `gated_by`, `resolved` |
+| `mario_action_data_transition` | `src/game/mario*.c` | `action_name`, `to_action`, `source`, `condition`, `function`, `file`, `line`, `gated_by` |
+| `mario_action_entry` | `src/game/interaction.c`, `level_update.c`, `mario*.c` | `to_action`, `origin`, `trigger`, `condition`, `function`, `call`, `target`, `file`, `line` |
 | `warp` | `levels/*/script.c` | `level`, `area` (0 = level-global), `node_id`, `dest_level`, `dest_area`, `dest_node`, `flags`, `is_painting` |
 | `instant_warp` | `levels/*/script.c` | `level`, `area`, `warp_index`, `dest_area`, `displace_x/y/z` |
 | `area` | `levels/*/script.c` | `level`, `area`, `geo`, `terrain_type`, `background_music`, `dialog` |
@@ -228,24 +229,37 @@ ACT_*, arg)`. The same tree-sitter machinery mines the whole machine from
   `check_for_instant_quicksand` needs `ACT_FLAG_INVULNERABLE`) only fires for
   actions whose own decoded flags satisfy the guard, so the group-wide attribution
   is trimmed to those — read straight off `mario_action.flags_json`, with `||`
-  conditions left alone as a conservative guard.
+  conditions left alone as a conservative guard. A helper called after the handler
+  has already changed the action is left alone too: the dive slide can end and
+  still check for an object to grab, as a different action.
 
-Three views and a table expose the edges:
+These views and tables expose the edges:
 
 | View / table | Holds | Columns |
 | --- | --- | --- |
 | `mario_transition` | literal-target edges (flag-refuted ones excluded) | `action_name`, `to_action` |
-| `mario_action_data_transition` | runtime targets resolved to a literal action | `action_name`, `to_action`, `source`, `function`, `file`, `line` |
-| `mario_all_transitions` | the dedup union of the two | `action_name`, `to_action` |
-| `mario_transition_refuted` | call-graph edges a flag (an argument, or the source action's own `ACT_FLAG_*`) disproves | `action_name`, `to_action`, `gated_by` |
+| `mario_action_data_transition` | runtime targets resolved to a literal action | `action_name`, `to_action`, `source`, `condition`, `function`, `file`, `line`, `gated_by` |
+| `mario_all_transitions` | the dedup union of the two, without refuted edges | `action_name`, `to_action` |
+| `mario_transition_refuted` | edges a flag (an argument, or the source action's own `ACT_FLAG_*`) disproves, and nothing else makes real | `action_name`, `to_action`, `gated_by` |
+| `mario_action_entry` | actions set from outside any handler, with no source action | `to_action`, `origin`, `trigger`, `condition`, `function`, … |
+| `mario_action_unreached` | actions with neither an edge nor an entry | `action_name` |
 
-`mario_action_data_transition` resolves the tractable runtime targets the same
-way `behavior_data_spawn` does: a forwarded land action
-(`common_air_action_step(m, ACT_JUMP_LAND, …)` → `act_jump` lands as
-`ACT_JUMP_LAND`) and a literal embedded in an expression (a ternary's two
-branches). The genuinely runtime tail — struct-table landings
-(`landingAction->endAction`) and two-level forwards — stays visible in
-**`mario_action_call_unclassified`**, the completeness residue.
+`mario_action_data_transition` resolves targets that are not a literal at the call
+site: a land action forwarded into a helper (`common_air_action_step(m,
+ACT_JUMP_LAND, …)`), a local picked by a few `if`s, a ternary, a helper's return
+value, a direct `m->action =`, and the landing tables — `act_jump_land` passes
+`&sJumpLandAction` to a helper that reads `->endAction` and hands
+`->aPressedAction` to a function-pointer setter, which is how a jump becomes a
+double and a long jump chains into another. Each caller keeps its own table's
+fields. Anything that could not be followed would stay visible in
+**`mario_action_call_unclassified`**; on the current decomp it is empty.
+
+**`mario_action_entry`** holds the other way into an action: code outside the
+handlers sets it. A tornado can grab Mario out of nearly anything, so there is no
+source action to draw an edge from; the row names what triggers it instead — the
+`INTERACT_*` type whose handler sets it (`INTERACT_TORNADO` →
+`ACT_TORNADO_TWIRLING`), or the `MARIO_SPAWN_*` case of a warp. With both,
+**`mario_action_unreached`** comes down to the zero state and dead code.
 
 ### Camera trigger zones
 
@@ -468,7 +482,7 @@ mypy                   # type-check
 
 ## Status & limitations
 
-30 tables (plus 17 views) are populated from a full current `n64decomp/sm64`
+32 tables (plus 20 views) are populated from a full current `n64decomp/sm64`
 checkout: placed objects, macro objects and special objects; models and
 per-level model loads, behaviors and their command scripts and native C code,
 macro/special presets; levels, courses and areas; warps and instant warps;

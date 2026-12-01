@@ -603,15 +603,18 @@ def test_mario_action_backbone(everything):
     # Packed flags decode from the 32-bit value.
     gp = next(a for a in actions if a.action_name == "ACT_GROUND_POUND")
     assert gp.group_name == "AIRBORNE" and "ATTACKING" in json.loads(gp.flags_json)
-    # ~1000 transition-setter call sites; every callee is one of the four setters.
+    # ~1000 transition sites: the four setters, a direct write to the field, and
+    # common_landing_cancels calling its function-pointer parameter.
     assert len(calls) > 700
     assert {c.call for c in calls} <= {
         "set_mario_action",
         "drop_and_set_mario_action",
         "hurt_and_set_mario_action",
         "set_jumping_action",
+        "m->action =",
+        "setAPressAction",
     }
-    assert all(c.file.startswith("src/game/mario") and c.line >= 1 for c in calls)
+    assert all(c.file.startswith("src/game/") and c.line >= 1 for c in calls)
 
 
 def test_mario_transitions_over_real_data(conn):
@@ -775,12 +778,23 @@ def test_mario_source_flag_refutation(conn):
         a: set(json.loads(f))
         for a, f in cur.execute("SELECT action_name, flags_json FROM mario_action")
     }
-    quicksand = srcs("ACT_QUICKSAND_DEATH")
-    # Every surviving quicksand-death source really is invulnerable...
-    assert quicksand and all("INVULNERABLE" in flags[a] for a in quicksand)
+    instant = {
+        r[0]
+        for r in cur.execute(
+            "SELECT action_name FROM mario_action_call WHERE gated_by IS NULL "
+            "AND function = 'check_for_instant_quicksand'"
+        ).fetchall()
+    }
+    # Every surviving instant-quicksand source really is invulnerable...
+    assert instant and all("INVULNERABLE" in flags[a] for a in instant)
+    assert len(instant) < 25
     # ...and the inflated reach (cutscene/teleport/dialog actions) is gone.
+    quicksand = srcs("ACT_QUICKSAND_DEATH")
     assert "ACT_CREDITS_CUTSCENE" not in quicksand
-    assert in_degree_lt(cur, "ACT_QUICKSAND_DEATH", 25)
+    # Sinking (mario_update_quicksand, in mario_step.c) takes anyone on the ground,
+    # except on a shell.
+    assert {"ACT_IDLE", "ACT_WALKING", "ACT_PUNCHING"} <= quicksand
+    assert "ACT_RIDING_SHELL_GROUND" not in quicksand
 
     # The refuted edges stay visible with the flag they fail.
     refuted = {
@@ -802,35 +816,73 @@ def test_mario_source_flag_refutation(conn):
     assert not (set(refuted) & live)
 
 
-def in_degree_lt(cur, to_action, n):
-    return (
+def test_mario_action_residue_is_visible(conn):
+    # Completeness audit: every transition in the game resolves to literal actions.
+    # A new shape the resolver cannot follow would show up here.
+    cur = conn.cursor()
+    assert cur.execute("SELECT * FROM mario_action_call_unclassified").fetchall() == []
+    # Every action has a known way in, except the zero state and dead code: two
+    # actions nothing sets, and the debug free-move nothing enters.
+    unreached = {
+        row[0] for row in cur.execute("SELECT * FROM mario_action_unreached").fetchall()
+    }
+    assert unreached == {
+        "ACT_UNINITIALIZED",
+        "ACT_DEBUG_FREE_MOVE",
+        "ACT_HOLD_PANTING_UNUSED",
+        "ACT_UNKNOWN_0002020E",
+    }
+
+
+def test_mario_action_entries_over_real_data(conn):
+    cur = conn.cursor()
+
+    def triggers(action):
+        return {
+            row[0]
+            for row in cur.execute(
+                "SELECT trigger FROM mario_action_entry WHERE to_action = ?", (action,)
+            ).fetchall()
+        }
+
+    assert triggers("ACT_TORNADO_TWIRLING") == {"INTERACT_TORNADO"}
+    assert triggers("ACT_PULLING_DOOR") == {"INTERACT_DOOR", "INTERACT_WARP_DOOR"}
+    assert triggers("ACT_EMERGE_FROM_PIPE") == {"MARIO_SPAWN_UNKNOWN_03"}
+    assert "INTERACT_HIT_FROM_BELOW" in triggers("ACT_TWIRLING")
+    # A knockback table read through determine_knockback_action's return value.
+    assert "INTERACT_DAMAGE" in triggers("ACT_HARD_BACKWARD_AIR_KB")
+    # Credits pass their action to a helper.
+    assert (
         cur.execute(
-            "SELECT COUNT(DISTINCT action_name) FROM mario_all_transitions "
-            "WHERE to_action = ?",
-            (to_action,),
+            "SELECT function FROM mario_action_entry "
+            "WHERE to_action = 'ACT_CREDITS_CUTSCENE'"
         ).fetchone()[0]
-        < n
+        == "warp_credits"
     )
 
 
-def test_mario_action_residue_is_visible(conn):
-    # Completeness audit: setter calls whose target is a computed/forwarded value
-    # (a landing table or a parameter) stay as visible residue, never silently
-    # dropped, and never overlap the resolved edges.
-    cur = conn.cursor()
-    residue = {
-        row[0]
-        for row in cur.execute(
-            "SELECT target FROM mario_action_call_unclassified"
-        ).fetchall()
-    }
-    assert residue
-    # The forwarded land/end/air-action locals we know are unresolved appear here.
-    assert any(t.endswith("Action") or "Action" in t for t in residue)
-    real_actions = {
-        row[0] for row in cur.execute("SELECT action_name FROM mario_action").fetchall()
-    }
-    assert not (residue & real_actions)
+def test_mario_landing_tables_over_real_data(conn):
+    live = set(
+        conn.cursor()
+        .execute("SELECT action_name, to_action FROM mario_all_transitions")
+        .fetchall()
+    )
+    # A jump's landing becomes a double jump, a double jump's a triple.
+    assert ("ACT_JUMP_LAND", "ACT_DOUBLE_JUMP") in live
+    assert ("ACT_DOUBLE_JUMP_LAND", "ACT_TRIPLE_JUMP") in live
+    assert ("ACT_JUMP_LAND", "ACT_TRIPLE_JUMP") not in live
+    # The long jump chains into itself (BLJs), but a jump landing has no long jump.
+    assert ("ACT_LONG_JUMP_LAND", "ACT_LONG_JUMP") in live
+    assert ("ACT_JUMP_LAND", "ACT_LONG_JUMP") not in live
+    # The dive slide can end on the frame an object is picked up, so that Mario
+    # picks it up standing; a dive in the air cannot.
+    assert ("ACT_DIVE_SLIDE", "ACT_PICKING_UP") in live
+    assert ("ACT_DIVE", "ACT_PICKING_UP") not in live
+    # A comparison inside a ternary is not a destination.
+    assert ("ACT_READING_AUTOMATIC_DIALOG", "ACT_UNLOCKING_STAR_DOOR") not in live
+    # A standing punch ends standing, a moving one walking.
+    assert ("ACT_PUNCHING", "ACT_IDLE") in live
+    assert ("ACT_PUNCHING", "ACT_CROUCH_SLIDE") not in live
 
 
 def test_mario_data_transitions_over_real_data(conn):
@@ -881,9 +933,9 @@ def test_mario_data_transitions_over_real_data(conn):
     # literal edges plus the resolved ones, and strictly larger than literal-only.
     lit = cur.execute("SELECT COUNT(*) FROM mario_transition").fetchone()[0]
     allt = cur.execute("SELECT COUNT(*) FROM mario_all_transitions").fetchone()[0]
-    data = cur.execute("SELECT COUNT(*) FROM mario_action_data_transition").fetchone()[
-        0
-    ]
+    data = cur.execute(
+        "SELECT COUNT(*) FROM mario_action_data_transition WHERE gated_by IS NULL"
+    ).fetchone()[0]
     assert data > 80
     assert allt == lit + data
 

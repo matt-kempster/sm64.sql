@@ -320,6 +320,7 @@ def _everything():
                 args_json='["m", "landAction", "0"]',
                 file="src/game/mario_actions_moving.c",
                 line=306,
+                resolved=False,
             ),
         ],
         sm64_mario_action_data_transitions=[
@@ -333,6 +334,7 @@ def _everything():
                 line=456,
             )
         ],
+        sm64_mario_action_entries=[],
         sm64_camera_triggers=[
             SM64CameraTrigger(
                 level="bob",
