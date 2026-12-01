@@ -313,6 +313,40 @@ def test_behavior_views_over_real_data(conn):
     assert collisions > 50
 
 
+def test_behavior_jumps_over_real_data(conn):
+    cur = conn.cursor()
+    # Every GOTO/CALL in the game resolves to a command in a known script.
+    jumps = cur.execute("SELECT COUNT(*) FROM behavior_jump").fetchone()[0]
+    written = cur.execute(
+        "SELECT COUNT(*) FROM behavior_command WHERE command IN ('GOTO', 'CALL')"
+    ).fetchone()[0]
+    assert jumps == written > 20
+    # King Whomp's own script is two SET_INTs and a GOTO into bhvSmallWhomp.
+    king = {
+        row[0]
+        for row in cur.execute(
+            "SELECT func FROM behavior_native WHERE behavior_name = 'bhvWhompKingBoss'"
+        ).fetchall()
+    }
+    assert king == {"bhv_whomp_loop"}
+    # The GOTO skips the small Whomp's coins.
+    assert (
+        cur.execute(
+            "SELECT COUNT(*) FROM behavior_effective_command "
+            "WHERE behavior_name = 'bhvWhompKingBoss' AND args LIKE 'oNumLootCoins%'"
+        ).fetchone()[0]
+        == 0
+    )
+    stars = {
+        row[0]
+        for row in cur.execute(
+            "SELECT behavior_name FROM behavior_all_spawns "
+            "WHERE spawned_behavior = 'bhvStarSpawnCoordinates'"
+        ).fetchall()
+    }
+    assert {"bhvWhompKingBoss", "bhvBalconyBigBoo", "bhvMerryGoRoundBigBoo"} <= stars
+
+
 def test_behavior_call_backbone(everything):
     calls = everything.sm64_behavior_calls
     # Hundreds of behaviors, thousands of native call sites.

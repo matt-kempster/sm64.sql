@@ -78,6 +78,7 @@ Pages on every push to `master`. See [`web/README.md`](web/README.md).
 | `special_object` | `levels/**/collision.inc.c` | `preset_name`, `preset_id`, `level`, `area`, `pos_x/y/z`, `yaw`, `bhv_param`, `bhv_param_value` |
 | `behavior` | `include/behavior_data.h` + `data/behavior_data.c` | `behavior_name`, `obj_list` |
 | `behavior_command` | `data/behavior_data.c` | `behavior_name`, `seq`, `command`, `args`, `args_json` |
+| `behavior_jump` | `data/behavior_data.c` | `behavior_name`, `seq`, `kind` (`goto`/`call`), `target_behavior`, `target_seq` |
 | `behavior_call` | `src/game/behaviors/*.inc.c` | `behavior_name`, `function`, `seq`, `call`, `args`, `args_json`, `file`, `line` |
 | `behavior_data_spawn` | `src/game/behaviors/*.inc.c` | `behavior_name`, `spawned_behavior`, `spawned_model`, `source`, `function`, `file`, `line` |
 | `mario_action` | `include/sm64.h` + `src/game/mario*.c` | `action_name`, `id` (hex), `group_name`, `flags_json`, `handler`, `file`, `line` |
@@ -106,8 +107,14 @@ table records one row per command, in order (`seq`), keeping the comma-joined
 `args` text plus `args_json`, a JSON array of the top-level-split arguments (so
 an expression like `(OBJ_FLAG_A | OBJ_FLAG_B)` stays one argument).
 
-Three **views** read that backbone to expose the high-value relations as plain
-columns that join like any other table:
+About twenty scripts are a few commands and then a `GOTO` into a sibling's script
+(`bhvWhompKingBoss` sets two fields and continues in `bhvSmallWhomp`).
+`behavior_jump` resolves each `GOTO` / `CALL` to the command it lands on, and the
+`behavior_effective_command` view lists every command a behavior really runs,
+inherited ones included (`script` / `seq` say where each is written).
+
+Three **views** read that to expose the high-value relations as plain columns
+that join like any other table:
 
 | View | From | Columns |
 | --- | --- | --- |
@@ -468,10 +475,8 @@ symbolic byte values (`WARP_NODE_*`, `STAR_INDEX_*`, `GOOMBA_SIZE_*`, …) resol
 to integers via the `constant` table.
 
 Behavior command scripts are recorded as an ordered command stream
-(`behavior_command`), but their *control flow* is not resolved: `GOTO` / `CALL`
-jump targets are kept as the raw argument text rather than linked to a command
-position. The data-binding opcodes (spawns, native calls, loaded resources) are
-surfaced as views; the loop/jump opcodes are just rows.
+(`behavior_command`), with `GOTO` / `CALL` targets resolved to the command they
+land on (`behavior_jump`). Loops and repeats are just rows.
 
 Not yet captured (contributions welcome):
 - Geo layouts, collision geometry, trajectories, and the *level* command script

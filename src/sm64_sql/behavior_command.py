@@ -29,7 +29,7 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Set, Tuple
 
 from sm64_sql.parse_utils import extract_call
 
@@ -43,6 +43,106 @@ class SM64BehaviorCommand:
     command: str  # the opcode macro, e.g. CALL_NATIVE, SPAWN_CHILD, BEGIN_LOOP
     args: str  # the arguments, comment-stripped and comma-joined ("" for none)
     args_json: str  # JSON array of the top-level-split arguments ("[]" for none)
+
+
+@dataclass
+class SM64BehaviorJump:
+    """A GOTO / CALL from one script into another (or itself).
+
+    Many behaviors are a few commands of their own followed by a GOTO into a
+    sibling's script: bhvWhompKingBoss sets two fields, then runs bhvSmallWhomp
+    from its third command on. Without the jump such a behavior appears to run no
+    native code at all."""
+
+    behavior_name: str  # the script the jump is in (joins behavior)
+    seq: int  # the jump's position in that script
+    kind: str  # "goto" or "call"
+    target_behavior: str  # the script it lands in (joins behavior)
+    target_seq: int  # the command it lands on
+
+
+# "#define SET_INT(field, value) \\ BC_BB(...), \\ BC_W(...)": each BC_* is a word.
+_MACRO_DEF = re.compile(r"^#define\s+(\w+)\([^)]*\)\s*\\\n((?:.*\\\n)*.*)", re.M)
+_BC_WORD = re.compile(r"\bBC_\w+\(")
+_JUMP_TARGET = re.compile(r"(bhv\w+)((?:\s*\+\s*\d+)*)")
+
+
+def parse_behavior_jumps(
+    behavior_data_c: Path, commands: List[SM64BehaviorCommand]
+) -> List[SM64BehaviorJump]:
+    """Resolve every GOTO/CALL target to the command it lands on.
+
+    A target is written as a word offset (``bhvSmallWhomp + 1 + 1``); the words
+    each command macro emits are read from its own ``#define``.
+    """
+    words = {
+        name: len(_BC_WORD.findall(body))
+        for name, body in _MACRO_DEF.findall(behavior_data_c.read_text())
+    }
+    scripts: Dict[str, List[SM64BehaviorCommand]] = {}
+    for command in commands:
+        scripts.setdefault(command.behavior_name, []).append(command)
+
+    jumps: List[SM64BehaviorJump] = []
+    for command in commands:
+        if command.command not in ("GOTO", "CALL"):
+            continue
+        match = _JUMP_TARGET.fullmatch(command.args)
+        if match is None or match.group(1) not in scripts:
+            continue
+        offset = sum(int(n) for n in re.findall(r"\d+", match.group(2)))
+        for target in scripts[match.group(1)]:
+            if offset <= 0:
+                break
+            offset -= words.get(target.command, 0)
+        else:
+            continue  # past the end of the script: leave it unresolved
+        if offset != 0:
+            continue  # lands inside a command: leave it unresolved
+        jumps.append(
+            SM64BehaviorJump(
+                command.behavior_name,
+                command.seq,
+                command.command.lower(),
+                match.group(1),
+                target.seq,
+            )
+        )
+    return jumps
+
+
+def effective_commands(
+    commands: List[SM64BehaviorCommand], jumps: List[SM64BehaviorJump]
+) -> Dict[str, List[SM64BehaviorCommand]]:
+    """Every command each behavior runs: its own script plus what it jumps into.
+
+    The same closure as the behavior_effective_command view.
+    """
+    scripts: Dict[str, List[SM64BehaviorCommand]] = {}
+    for command in commands:
+        scripts.setdefault(command.behavior_name, []).append(command)
+    jumps_from: Dict[str, List[SM64BehaviorJump]] = {}
+    for jump in jumps:
+        jumps_from.setdefault(jump.behavior_name, []).append(jump)
+
+    result: Dict[str, List[SM64BehaviorCommand]] = {}
+    for behavior in scripts:
+        seen: Set[Tuple[str, int]] = set()
+        stack = [(behavior, 0)]
+        out: Dict[Tuple[str, int], SM64BehaviorCommand] = {}
+        while stack:
+            script, start = stack.pop()
+            if (script, start) in seen:
+                continue
+            seen.add((script, start))
+            for command in scripts[script]:
+                if command.seq >= start:
+                    out.setdefault((script, command.seq), command)
+            for jump in jumps_from.get(script, ()):
+                if jump.seq >= start:
+                    stack.append((jump.target_behavior, jump.target_seq))
+        result[behavior] = list(out.values())
+    return result
 
 
 def parse_behavior_commands(behavior_data_c: Path) -> List[SM64BehaviorCommand]:

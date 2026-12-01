@@ -10,7 +10,13 @@ from sm64_sql.behavior_call import (
     SM64BehaviorDataSpawn,
     parse_behavior_calls,
 )
-from sm64_sql.behavior_command import SM64BehaviorCommand, parse_behavior_commands
+from sm64_sql.behavior_command import (
+    SM64BehaviorCommand,
+    SM64BehaviorJump,
+    effective_commands,
+    parse_behavior_commands,
+    parse_behavior_jumps,
+)
 from sm64_sql.camera_trigger import SM64CameraTrigger, parse_camera_triggers
 from sm64_sql.constant import SM64Constant, parse_constants
 from sm64_sql.course import SM64Course, parse_courses
@@ -70,6 +76,7 @@ class SM64Everything:
     sm64_model_loads: List[SM64ModelLoad]
     sm64_constants: List[SM64Constant]
     sm64_behavior_commands: List[SM64BehaviorCommand]
+    sm64_behavior_jumps: List[SM64BehaviorJump]
     sm64_behavior_calls: List[SM64BehaviorCall]
     sm64_behavior_data_spawns: List[SM64BehaviorDataSpawn]
     sm64_mario_actions: List[SM64MarioAction]
@@ -107,6 +114,7 @@ ENTITY_TABLES: List[Tuple[str, Type[Any], str]] = [
     ("model_load", SM64ModelLoad, "sm64_model_loads"),
     ("constant", SM64Constant, "sm64_constants"),
     ("behavior_command", SM64BehaviorCommand, "sm64_behavior_commands"),
+    ("behavior_jump", SM64BehaviorJump, "sm64_behavior_jumps"),
     ("behavior_call", SM64BehaviorCall, "sm64_behavior_calls"),
     ("behavior_data_spawn", SM64BehaviorDataSpawn, "sm64_behavior_data_spawns"),
     ("mario_action", SM64MarioAction, "sm64_mario_actions"),
@@ -241,6 +249,11 @@ TABLE_KEYS: Dict[str, TableKeys] = {
     "behavior_command": TableKeys(
         foreign_keys=(_fk("behavior_name", "behavior", "behavior_name"),)
     ),
+    # target_behavior may be a script behavior_data.h does not declare (the same
+    # bhvSunkenShipSetRotation gap as behavior_command), hence no FK on it.
+    "behavior_jump": TableKeys(
+        foreign_keys=(_fk("behavior_name", "behavior", "behavior_name"),)
+    ),
     # ---- behavior native-code backbone ----
     "behavior_call": TableKeys(
         foreign_keys=(_fk("behavior_name", "behavior", "behavior_name"),)
@@ -292,6 +305,28 @@ TABLE_KEYS: Dict[str, TableKeys] = {
 # the parser, so the views only select positions — no fragile SQL string-cutting.
 # db.write_to_db creates these after the tables are populated.
 ENTITY_VIEWS: List[Tuple[str, str]] = [
+    # Every command a behavior actually runs: its own script, plus the part of any
+    # script it GOTOs / CALLs into (behavior_jump), transitively. bhvWhompKingBoss
+    # is two SET_INTs and a GOTO into bhvSmallWhomp, so the King's code is only
+    # visible here. script/seq say where each command is written. The relation
+    # views below read this, so they cover inherited commands too.
+    (
+        "behavior_effective_command",
+        """
+        CREATE VIEW behavior_effective_command AS
+        WITH RECURSIVE runs(behavior_name, script, start) AS (
+            SELECT DISTINCT behavior_name, behavior_name, 0 FROM behavior_command
+            UNION
+            SELECT r.behavior_name, j.target_behavior, j.target_seq
+            FROM runs r JOIN behavior_jump j
+              ON j.behavior_name = r.script AND j.seq >= r.start
+        )
+        SELECT DISTINCT r.behavior_name, c.behavior_name AS script, c.seq,
+               c.command, c.args, c.args_json
+        FROM runs r JOIN behavior_command c
+          ON c.behavior_name = r.script AND c.seq >= r.start
+        """,
+    ),
     # What each behavior spawns: SPAWN_CHILD / SPAWN_OBJ take (model, behavior);
     # SPAWN_CHILD_WITH_PARAM takes (bhvParam, model, behavior).
     (
@@ -303,7 +338,7 @@ ENTITY_VIEWS: List[Tuple[str, str]] = [
                json_extract(args_json, '$[0]') AS spawned_model,
                json_extract(args_json, '$[1]') AS spawned_behavior,
                NULL AS bhv_param
-        FROM behavior_command
+        FROM behavior_effective_command
         WHERE command IN ('SPAWN_CHILD', 'SPAWN_OBJ')
         UNION ALL
         SELECT behavior_name, seq,
@@ -311,7 +346,7 @@ ENTITY_VIEWS: List[Tuple[str, str]] = [
                json_extract(args_json, '$[1]') AS spawned_model,
                json_extract(args_json, '$[2]') AS spawned_behavior,
                json_extract(args_json, '$[0]') AS bhv_param
-        FROM behavior_command
+        FROM behavior_effective_command
         WHERE command = 'SPAWN_CHILD_WITH_PARAM'
         """,
     ),
@@ -321,7 +356,7 @@ ENTITY_VIEWS: List[Tuple[str, str]] = [
         """
         CREATE VIEW behavior_native AS
         SELECT behavior_name, seq, json_extract(args_json, '$[0]') AS func
-        FROM behavior_command
+        FROM behavior_effective_command
         WHERE command = 'CALL_NATIVE'
         """,
     ),
@@ -332,15 +367,15 @@ ENTITY_VIEWS: List[Tuple[str, str]] = [
         CREATE VIEW behavior_resource AS
         SELECT behavior_name, seq, 'animation' AS kind,
                json_extract(args_json, '$[1]') AS symbol
-        FROM behavior_command WHERE command = 'LOAD_ANIMATIONS'
+        FROM behavior_effective_command WHERE command = 'LOAD_ANIMATIONS'
         UNION ALL
         SELECT behavior_name, seq, 'collision' AS kind,
                json_extract(args_json, '$[0]') AS symbol
-        FROM behavior_command WHERE command = 'LOAD_COLLISION_DATA'
+        FROM behavior_effective_command WHERE command = 'LOAD_COLLISION_DATA'
         UNION ALL
         SELECT behavior_name, seq, 'model' AS kind,
                json_extract(args_json, '$[0]') AS symbol
-        FROM behavior_command WHERE command = 'SET_MODEL'
+        FROM behavior_effective_command WHERE command = 'SET_MODEL'
         """,
     ),
     # ----- relations mined from the native C (behavior_call backbone) -----
@@ -784,15 +819,24 @@ def parse_repo(repo: Path) -> SM64Everything:
     sm64_behavior_commands = (
         parse_behavior_commands(behavior_data_c) if behavior_data_c.is_file() else []
     )
+    # Where each script GOTOs / CALLs into another one.
+    sm64_behavior_jumps = (
+        parse_behavior_jumps(behavior_data_c, sm64_behavior_commands)
+        if behavior_data_c.is_file()
+        else []
+    )
     # The C code each behavior runs, mined from src/game/behaviors/. The roots
-    # are the CALL_NATIVE functions in the command stream above; reachability
-    # from them attributes every call site to its behavior(s).
+    # are the CALL_NATIVE functions in its command stream, including the scripts
+    # it jumps into; reachability from them attributes every call site to its
+    # behavior(s).
     root_to_behaviors: Dict[str, List[str]] = {}
-    for command in sm64_behavior_commands:
-        if command.command == "CALL_NATIVE" and command.args:
-            root_to_behaviors.setdefault(command.args, [])
-            if command.behavior_name not in root_to_behaviors[command.args]:
-                root_to_behaviors[command.args].append(command.behavior_name)
+    behavior_runs = effective_commands(sm64_behavior_commands, sm64_behavior_jumps)
+    for behavior_name, run in behavior_runs.items():
+        for command in run:
+            if command.command == "CALL_NATIVE" and command.args:
+                owners = root_to_behaviors.setdefault(command.args, [])
+                if behavior_name not in owners:
+                    owners.append(behavior_name)
     parsed_behavior_code = parse_behavior_calls(repo, root_to_behaviors)
     sm64_behavior_calls = parsed_behavior_code.calls
     sm64_behavior_data_spawns = parsed_behavior_code.data_spawns
@@ -850,6 +894,7 @@ def parse_repo(repo: Path) -> SM64Everything:
         sm64_model_loads=sm64_model_loads,
         sm64_constants=sm64_constants,
         sm64_behavior_commands=sm64_behavior_commands,
+        sm64_behavior_jumps=sm64_behavior_jumps,
         sm64_behavior_calls=sm64_behavior_calls,
         sm64_behavior_data_spawns=sm64_behavior_data_spawns,
         sm64_mario_actions=sm64_mario_actions,

@@ -242,6 +242,7 @@ def _everything():
                 args_json='["goomba_seg8_collision"]',
             ),
         ],
+        sm64_behavior_jumps=[],
         sm64_behavior_calls=[
             SM64BehaviorCall(
                 behavior_name="bhvGoomba",

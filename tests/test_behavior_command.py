@@ -1,6 +1,11 @@
 import json
+from pathlib import Path
 
-from sm64_sql.behavior_command import parse_behavior_commands
+from sm64_sql.behavior_command import (
+    effective_commands,
+    parse_behavior_commands,
+    parse_behavior_jumps,
+)
 
 BEHAVIOR_DATA_C = """\
 static const BehaviorScript bhvGoomba[] = {
@@ -87,3 +92,39 @@ def test_spawn_argument_positions(tmp_path):
         "bhvBowserFlame",
     ]
     assert json.loads(by[("bhvBowser", 3)].args_json) == ["1", "MODEL_NONE", "bhvFoo"]
+
+
+def test_goto_lands_on_the_right_command(tmp_path: Path):
+    # Like bhvWhompKingBoss: the offset counts words, so the two-word SET_INT is
+    # skipped as a whole and the King does not inherit the small Whomp's coins.
+    path = tmp_path / "behavior_data.c"
+    path.write_text(
+        "#define BEGIN(objList) \\\n"
+        "    BC_BB(0x00, objList)\n"
+        "\n"
+        "#define SET_WIDE(field, value) \\\n"
+        "    BC_BB(0x10, field), \\\n"
+        "    BC_W(value)\n"
+        "\n"
+        "const BehaviorScript bhvKing[] = {\n"
+        "    BEGIN(OBJ_LIST_SURFACE),\n"
+        "    GOTO(bhvSmall + 1 + 2),\n"
+        "};\n"
+        "const BehaviorScript bhvSmall[] = {\n"
+        "    BEGIN(OBJ_LIST_SURFACE),\n"
+        "    SET_WIDE(oNumLootCoins, 5),\n"
+        "    CALL_NATIVE(bhv_whomp_loop),\n"
+        "    GOTO(bhvSmall),\n"  # a script may jump to itself
+        "};\n"
+        "const BehaviorScript bhvBad[] = {\n"
+        "    GOTO(bhvSmall + 2),\n"  # inside SET_WIDE: left unresolved
+        "};\n"
+    )
+    commands = parse_behavior_commands(path)
+    jumps = parse_behavior_jumps(path, commands)
+    assert [(j.behavior_name, j.target_behavior, j.target_seq) for j in jumps] == [
+        ("bhvKing", "bhvSmall", 2),
+        ("bhvSmall", "bhvSmall", 0),
+    ]
+    king = effective_commands(commands, jumps)["bhvKing"]
+    assert "bhv_whomp_loop" in [c.args for c in king]
